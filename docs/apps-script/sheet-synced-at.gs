@@ -1,23 +1,30 @@
 /**
- * Sheet-managed "Synced At" for the TERS tabs.
+ * Sheet-managed "last changed" tracking for the TERS tabs.
  *
- * Stamps each row the moment its data changes, so the timestamp lives in the
- * spreadsheet and covers every kind of change — API writes from the sync
- * service AND manual edits typed directly into the sheet, which the service
- * never sees.
+ * The timestamp lives in its own tab inside the spreadsheet, NOT as a column on
+ * the data tabs, so `Incident Import` (A:E) and `Data Import` (B:F) keep exactly
+ * the shape TERS already relies on — no new column, no header to add, nothing for
+ * the sync service or a downstream reader to trip over.
  *
  * How it works
- *   1. Reads the data columns of each tab.
- *   2. Hashes each row (SHA-256 of the data cells only — never the stamp column).
- *   3. Compares against the hash recorded in the hidden `_sync_state` tab.
- *   4. Writes the current time into "Synced At" only where the hash changed.
+ *   1. Reads the data columns of each tab (read-only).
+ *   2. Hashes each row (SHA-256 of the data cells).
+ *   3. Compares against the hash remembered in the `_sync_audit` tab.
+ *   4. Records the current time against the rows whose hash changed.
  *
- * Rows are keyed by Incident ID / Email, so inserting or deleting rows does not
- * restamp unrelated rows.
+ * Rows are keyed by Incident ID / Email, so inserting, deleting or sorting rows
+ * does not restamp unrelated records.
+ *
+ * Set MODE to 'column' only if a visible Synced At column on the data tabs is
+ * explicitly wanted — see docs/sheet-synced-at.md.
  *
  * Setup: Extensions > Apps Script > paste this file > run `installTriggers`
- * once (authorise when prompted). See docs/sheet-synced-at.md.
+ * once (authorise when prompted).
  */
+
+// 'sidecar' (default): timestamps live only in the _sync_audit tab.
+// 'column': also writes a Synced At column on each data tab.
+const MODE = 'sidecar';
 
 const SHEETS = [
     {
@@ -38,6 +45,7 @@ const SHEETS = [
     },
 ];
 
+const AUDIT_TAB = '_sync_audit';
 const STATE_TAB = '_sync_state';
 const STAMP_FORMAT = 'yyyy-mm-dd hh:mm:ss';   // rendered in the spreadsheet's timezone
 const LOCK_TIMEOUT_MS = 30000;
@@ -49,9 +57,10 @@ function stampChangedRows() {
 
     try {
         const book = SpreadsheetApp.getActive();
-        const state = loadState(book);
-        const next = {};
         const now = new Date();
+        const columnMode = MODE === 'column';
+        const state = columnMode ? loadState(book) : loadAudit(book);
+        const next = {};
         let stamped = 0;
 
         SHEETS.forEach((cfg) => {
@@ -65,9 +74,9 @@ function stampChangedRows() {
             const data = sheet
                 .getRange(cfg.dataStartRow, cfg.firstDataColumn, rowCount, cfg.dataColumns)
                 .getValues();
-            const stamps = sheet
-                .getRange(cfg.dataStartRow, cfg.stampColumn, rowCount, 1)
-                .getValues();
+            const stamps = columnMode
+                ? sheet.getRange(cfg.dataStartRow, cfg.stampColumn, rowCount, 1).getValues()
+                : null;
 
             let dirty = false;
 
@@ -82,14 +91,17 @@ function stampChangedRows() {
                 const previous = state[key];
 
                 if (previous && previous.hash === hash) {
-                    next[key] = previous;               // unchanged: keep the stamp
+                    next[key] = previous;               // unchanged: keep the timestamp
                     continue;
                 }
 
-                stamps[i][0] = now;
-                next[key] = { hash, stampedAt: now.toISOString() };
-                dirty = true;
+                next[key] = { tab: cfg.name, hash, stampedAt: now.toISOString() };
                 stamped += 1;
+
+                if (stamps) {
+                    stamps[i][0] = now;
+                    dirty = true;
+                }
             }
 
             if (dirty) {
@@ -99,10 +111,12 @@ function stampChangedRows() {
             }
         });
 
-        saveState(book, next);
+        if (columnMode) saveState(book, next);
+        else saveAudit(book, next);
 
         if (stamped > 0) {
-            console.log(`Synced At: stamped ${stamped} row(s)`);
+            const where = columnMode ? 'data tab column' : AUDIT_TAB;
+            console.log(`Last changed: recorded ${stamped} row(s) in ${where}`);
         }
     } finally {
         lock.releaseLock();
@@ -124,11 +138,13 @@ function installTriggers() {
     ScriptApp.newTrigger('stampChangedRows').forSpreadsheet(book).onChange().create();
     ScriptApp.newTrigger('stampChangedRows').timeBased().everyMinutes(5).create();
 
-    formatStampColumns();
-    stampChangedRows();     // first pass: stamp every row as of now
+    if (MODE === 'column') formatStampColumns();
+    else formatAuditTab();
+
+    stampChangedRows();     // first pass: record every row as of now
 }
 
-/** Applies the date format to the stamp columns. */
+/** Applies the date format to the stamp columns (MODE = 'column' only). */
 function formatStampColumns() {
     const book = SpreadsheetApp.getActive();
 
@@ -141,6 +157,13 @@ function formatStampColumns() {
             .getRange(cfg.dataStartRow, cfg.stampColumn, rows, 1)
             .setNumberFormat(STAMP_FORMAT);
     });
+}
+
+/** Applies the date format to the audit tab's display column. */
+function formatAuditTab() {
+    const sheet = ensureAuditTab(SpreadsheetApp.getActive());
+    sheet.getRange(2, 3, Math.max(sheet.getMaxRows() - 1, 1), 1).setNumberFormat(STAMP_FORMAT);
+    sheet.hideColumns(5);   // Fingerprint column — machine bookkeeping, not for reading
 }
 
 // --- helpers -------------------------------------------------------------
@@ -188,6 +211,63 @@ function ensureStateTab(book) {
     if (!sheet) {
         sheet = book.insertSheet(STATE_TAB);
         sheet.hideSheet();
+    }
+
+    return sheet;
+}
+
+// --- sidecar audit tab (MODE = 'sidecar') --------------------------------
+// Tab | Record | Last changed (local) | Last changed (UTC) | Fingerprint
+// The data tabs are only ever read.
+
+function loadAudit(book) {
+    const sheet = ensureAuditTab(book);
+    const values = sheet.getDataRange().getValues();
+    const state = {};
+
+    values.slice(1).forEach((row) => {
+        const tab = String(row[0] || '');
+        const record = String(row[1] || '');
+        if (!tab || !record) return;
+
+        state[`${tab}::${record}`] = {
+            tab,
+            hash: String(row[4] || ''),
+            stampedAt: String(row[3] || ''),
+        };
+    });
+
+    return state;
+}
+
+function saveAudit(book, state) {
+    const sheet = ensureAuditTab(book);
+    const keys = Object.keys(state).sort();
+    const rows = keys.map((key) => {
+        const entry = state[key];
+        const record = key.split('::').slice(1).join('::');
+
+        return [
+            entry.tab || key.split('::')[0],
+            record,
+            entry.stampedAt ? new Date(entry.stampedAt) : '',
+            entry.stampedAt,
+            entry.hash,
+        ];
+    });
+
+    sheet.clearContents();
+    sheet.getRange(1, 1, 1, 5).setValues([
+        ['Tab', 'Record', 'Last changed (local)', 'Last changed (UTC)', 'Fingerprint'],
+    ]);
+    if (rows.length) sheet.getRange(2, 1, rows.length, 5).setValues(rows);
+}
+
+function ensureAuditTab(book) {
+    let sheet = book.getSheetByName(AUDIT_TAB);
+
+    if (!sheet) {
+        sheet = book.insertSheet(AUDIT_TAB);
     }
 
     return sheet;
